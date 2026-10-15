@@ -611,9 +611,7 @@ mod tests {
         let readable = hkcu
             .open_subkey_with_flags(RUN_KEY, KEY_READ)
             .expect("open the Run registry key for reading");
-        let original_run: Option<String> = readable
-            .get_value::<String, _>(RUN_VALUE_NAME)
-            .ok();
+        let original_run: Option<String> = readable.get_value::<String, _>(RUN_VALUE_NAME).ok();
         drop(readable);
         let writable = hkcu
             .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
