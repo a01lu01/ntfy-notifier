@@ -1,4 +1,5 @@
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -27,13 +28,21 @@ use windows::Win32::UI::Shell::{
     ShellLink, KF_FLAG_DEFAULT,
 };
 use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+#[cfg(test)]
+use winreg::enums::{KEY_READ, REG_BINARY};
+#[cfg(test)]
+use winreg::types::ToRegValue;
 use winreg::RegKey;
+#[cfg(test)]
+use winreg::RegValue;
 
 const APP_NAME: &str = "ntfy-Notifier";
 const APP_USER_MODEL_ID: &str = "ntfy-Notifier";
 const SHORTCUT_FILE_NAME: &str = "ntfy-Notifier.lnk";
 const RUN_VALUE_NAME: &str = "ntfy-Notifier";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_APPROVED_RUN_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const APP_USER_MODEL_REGISTRY_KEY: &str = r"Software\Classes\AppUserModelId\ntfy-Notifier";
 
 #[cfg(test)]
@@ -84,11 +93,12 @@ pub fn set_auto_start(enabled: bool, exe: &Path) -> Result<(), String> {
         let command = quoted_executable_command(exe)?;
         let command_value = command.as_os_str();
         run.set_value(RUN_VALUE_NAME, &command_value)
-            .map_err(|error| format!("writing the Windows Run registry value failed: {error}"))
+            .map_err(|error| format!("writing the Windows Run registry value failed: {error}"))?;
+        clear_startup_approved(&hkcu)
     } else {
         let run = match hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
             Ok(run) => run,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(format!(
                     "opening the Windows Run registry key failed: {error}"
@@ -97,11 +107,34 @@ pub fn set_auto_start(enabled: bool, exe: &Path) -> Result<(), String> {
         };
         match run.delete_value(RUN_VALUE_NAME) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!(
                 "removing the Windows Run registry value failed: {error}"
             )),
         }
+    }
+}
+
+/// Drop Windows' own auto-start approval record for this application.
+///
+/// Task Manager records a disabled Run entry as a `StartupApproved\Run` value, a state the entry
+/// itself never reveals. Leaving it behind keeps the app out of every later sign-in even after
+/// this application rewrites or re-creates its own Run value, so the user sees auto-start enabled
+/// in the app while Windows silently skips it. Removing the record restores the first-seen default
+/// of an enabled scheduled start, and is therefore what both toggling auto-start on and repairing
+/// it at startup must do.
+fn clear_startup_approved(hkcu: &RegKey) -> Result<(), String> {
+    // `create_subkey` also succeeds when the key already exists, which keeps this step idempotent
+    // and independent of whether Windows has written its approval store yet.
+    let (key, _) = hkcu
+        .create_subkey(STARTUP_APPROVED_RUN_KEY)
+        .map_err(|error| format!("opening the Windows startup approval key failed: {error}"))?;
+    match key.delete_value(RUN_VALUE_NAME) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "clearing the Windows startup approval record failed: {error}"
+        )),
     }
 }
 
@@ -531,6 +564,89 @@ mod tests {
         let error =
             quoted_executable_command(Path::new(&invalid)).expect_err("embedded NUL must fail");
         assert!(error.contains("embedded NUL"));
+    }
+
+    #[test]
+    fn enabling_auto_start_clears_the_startup_approval_record() {
+        /// `ToRegValue` covers `u32`, `u64` and string types only, so tests that must seed the
+        /// approval store's binary layout need their own wrapper.
+        struct RawBinary(Vec<u8>);
+
+        impl ToRegValue for RawBinary {
+            fn to_reg_value(&self) -> RegValue {
+                RegValue {
+                    bytes: self.0.clone(),
+                    vtype: REG_BINARY,
+                }
+            }
+        }
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        // The test root, its `StartupApproved\Run` child and the temp path a concurrent consumer of
+        // `HKCU` sees all cancel out, so this module never touches the machine's real store.
+        let (temp_root, _) = hkcu
+            .create_subkey(r"Software\ntfy-notifier-test\startup-approval")
+            .expect("create test root");
+        // Task Manager writes this record when it disables a Run entry, and Windows then skips the
+        // entry at every later sign-in no matter what this application writes.
+        let (approval, _) = temp_root
+            .create_subkey(STARTUP_APPROVED_RUN_KEY)
+            .expect("create the test approval store");
+        approval
+            .set_value(RUN_VALUE_NAME, &RawBinary(vec![0x03, 0x00, 0x00, 0x00]))
+            .expect("seed the disabled approval record");
+
+        clear_startup_approved(&temp_root).expect("clear the approval record");
+
+        assert!(
+            approval.get_raw_value(RUN_VALUE_NAME).is_err(),
+            "the startup approval record must be gone so Windows applies its enabled default"
+        );
+        // Repeating the repair must stay harmless.
+        clear_startup_approved(&temp_root).expect("clearing a missing record must succeed");
+
+        // `set_auto_start` writes the real Run value, so this test must both read and write it
+        // through separate handles: a `KEY_SET_VALUE` handle cannot read, and a failed read here
+        // would silently discard the machine's own auto-start configuration.
+        let readable = hkcu
+            .open_subkey_with_flags(RUN_KEY, KEY_READ)
+            .expect("open the Run registry key for reading");
+        let original_run: Option<String> = readable
+            .get_value::<String, _>(RUN_VALUE_NAME)
+            .ok();
+        drop(readable);
+        let writable = hkcu
+            .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+            .expect("open the Run registry key for writing");
+        let current_exe = std::env::current_exe().expect("resolve the running test executable");
+
+        let enabled = set_auto_start(true, &current_exe);
+        let written: Option<String> = match hkcu.open_subkey(RUN_KEY) {
+            Ok(key) => key.get_value::<String, _>(RUN_VALUE_NAME).ok(),
+            Err(_) => None,
+        };
+
+        // Restore before asserting, so a failed expectation cannot leave the test process
+        // registered as the machine's auto-start command.
+        drop(writable.delete_value(RUN_VALUE_NAME));
+        if let Some(original_run) = original_run {
+            writable
+                .set_value(RUN_VALUE_NAME, &original_run)
+                .expect("restore the machine's Run value");
+        }
+
+        enabled.expect("enable auto-start");
+        assert!(
+            written
+                .as_deref()
+                .is_some_and(|value| value.contains("ntfy-notifier")),
+            "enabling auto-start must still write the Run value, got {written:?}"
+        );
+
+        // The child store is dropped first so `delete_subkey_all` has nothing left to fail on.
+        drop(approval);
+        drop(temp_root);
+        drop(hkcu.delete_subkey_all(r"Software\ntfy-notifier-test"));
     }
 
     fn read_shortcut_properties(path: &Path) -> Result<ShortcutProperties, String> {

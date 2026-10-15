@@ -3,6 +3,9 @@ build/
 dist/
 *.spec.cache
 
+# Downloaded release assets (binaries, not sources)
+releases/
+
 # Python
 __pycache__/
 *.pyc
