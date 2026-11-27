@@ -26,8 +26,15 @@ Windows 系统托盘 / Android 常驻通知工具，订阅 ntfy 消息并弹出�
 
 <https://github.com/a01lu01/ntfy-notifier/releases>
 
+**当前发布版为 `v1.0.0`**，包含两个 Windows 附件：
+
 - `ntfy-notifier.exe`：便携版，直接运行
-- `ntfy-Notifier_1.1.9_x64-setup.exe`：NSIS 安装包
+- `ntfy-Notifier_1.0.0_x64-setup.exe`：NSIS 安装包
+
+> 自 1.0.0 之后仓库已迭代到 1.1.9，修复了 Windows 开机自启、表格交互等问题，但尚未发布对应的 Release。
+> 需要最新版本请按下方「打包」章节从源码构建。
+
+Android 版目前只提供源码构建方式（见「Android 构建」），未随 Release 分发 APK。
 
 ## 开发环境
 
@@ -127,10 +134,14 @@ Android 端说明：
 
 | 文件 | 用途 |
 | --- | --- |
-| `config.json` | 配置，密码以 DPAPI 加密保存 |
+| `config.json` | 配置，密码以 Windows DPAPI 加密保存 |
+| `preferences.json` | 界面主题偏好（与 `config.json` 分开存储） |
 | `history.db` | SQLite 推送历史（最近 1000 条） |
 | `ui_state.json` | 表格列顺序与列宽记忆 |
 | `rules.json` | 验证码规则（关键词、位数、匹配模式、优先级） |
+| `app.ico` | 通知图标，运行时自动生成 |
+
+> 密码加密依赖 Windows DPAPI，与当前 Windows 用户绑定。直接拷贝 `config.json` 到其他电脑无法解密，需在新机器上重新填写密码。
 
 ## 测试
 
@@ -144,22 +155,37 @@ cd tauri/src-tauri
 cargo test
 ```
 
+CI 还会额外强制检查格式与 Clippy 告警，建议推送前本地先跑一遍：
+
+```powershell
+cd tauri/src-tauri
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+```
+
 ## 项目结构
 
 ```text
 ntfy-notifier/
 ├── tauri/
 │   ├── src/                  # 前端：HTML/CSS/JS
+│   │   ├── main.js           # 页面编排与全部 UI 逻辑
 │   │   ├── rules-model.js    # 验证码规则前端模型
-│   │   └── table-model.js    # 表格列排序/调宽模型
+│   │   ├── table-model.js    # 表格列排序/调宽模型
+│   │   ├── history-poller.js # 移动端历史轮询
+│   │   ├── settings-model.js # 设置页数据模型与校验
+│   │   └── styles.css        # 样式与主题变量
 │   ├── public/assets/fonts/  # 打包使用的字体
 │   ├── tests/                # 前端单元测试
 │   ├── src-tauri/            # Rust 后端与打包配置
 │   │   ├── src/              # 配置、订阅、历史、规则、通知等模块
-│   │   │   ├── ntfy.rs       # SSE 订阅循环
-│   │   │   ├── rules.rs      # 验证码规则匹配/持久化
+│   │   │   ├── subscription.rs   # 订阅状态机、退避重连
+│   │   │   ├── sse.rs            # SSE 帧解码
+│   │   │   ├── history.rs        # SQLite 历史与订阅游标
+│   │   │   ├── rules.rs          # 验证码规则匹配/持久化
+│   │   │   ├── startup.rs        # Windows 开机自启与快捷方式
 │   │   │   ├── notify_mobile.rs  # 安卓通知插件（Rust 端）
-│   │   │   └── appdata.rs    # 跨平台数据目录
+│   │   │   └── appdata.rs        # 跨平台数据目录
 │   │   ├── gen/android/      # Android 工程（Kotlin 插件/前台服务）
 │   │   └── tauri.conf.json   # 窗口与打包配置
 │   └── package.json
@@ -168,6 +194,8 @@ ntfy-notifier/
 │   └── ui-design.md          # 界面设计规格（字体/颜色/尺寸）
 └── README.md
 ```
+
+> 版本号需在 `tauri/package.json`、`tauri/src-tauri/Cargo.toml`、`tauri/src-tauri/tauri.conf.json` 三处保持同步。
 
 ## 历史说明
 

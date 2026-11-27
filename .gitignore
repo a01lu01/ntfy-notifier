@@ -6,6 +6,10 @@ dist/
 # Downloaded release assets (binaries, not sources)
 releases/
 
+# Local-only docs containing server credentials, IPs and operator notes.
+# Keep on disk for handover, never commit.
+*.local.md
+
 # Python
 __pycache__/
 *.pyc
