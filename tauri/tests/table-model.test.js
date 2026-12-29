@@ -6,7 +6,11 @@ import {
   moveInArray,
   resizeColumnBoundary
 } from "../src/table-model.js";
-import { columnDragOptions, isResizeHandleEvent } from "../src/table-drag.js";
+import {
+  bindColumnResize,
+  columnDragOptions,
+  isResizeHandleEvent
+} from "../src/table-drag.js";
 
 test("moves an array item forward to the target index", () => {
   assert.deepEqual(moveInArray(["a", "b", "c"], 0, 2), ["b", "c", "a"]);
@@ -67,4 +71,108 @@ test("resizes the last column independently when there is no next column", () =>
     current: 230,
     next: null,
   });
+});
+
+function createFakeTarget() {
+  const listeners = new Map();
+  const captured = new Set();
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of [...(listeners.get(type) ?? [])]) {
+        fn(event);
+      }
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size ?? 0;
+    },
+    setPointerCapture(id) {
+      captured.add(id);
+    },
+    hasPointerCapture(id) {
+      return captured.has(id);
+    },
+    releasePointerCapture(id) {
+      captured.delete(id);
+    }
+  };
+}
+
+test("column resize resets cleanly after pointercancel and allows subsequent drags", () => {
+  const handle = createFakeTarget();
+  const doc = createFakeTarget();
+  const win = createFakeTarget();
+  const moves = [];
+  const ends = [];
+
+  const controller = bindColumnResize(handle, {
+    doc,
+    win,
+    onStart: (e) => ({ startX: e.clientX }),
+    onMove: (e, s) => moves.push(e.clientX - s.startX),
+    onEnd: (result) => ends.push(result)
+  });
+
+  handle.dispatch("pointerdown", { button: 0, pointerId: 1, clientX: 100 });
+  assert.equal(controller.isResizing(), true);
+  assert.equal(handle.hasPointerCapture(1), true);
+
+  // Unrelated pointer is ignored
+  doc.dispatch("pointermove", { pointerId: 2, clientX: 999 });
+  assert.deepEqual(moves, []);
+
+  doc.dispatch("pointermove", { pointerId: 1, clientX: 120 });
+  assert.deepEqual(moves, [20]);
+
+  // Gesture interrupted by pointercancel
+  doc.dispatch("pointercancel", { pointerId: 1 });
+  assert.equal(controller.isResizing(), false);
+  assert.equal(handle.hasPointerCapture(1), false);
+  assert.equal(doc.listenerCount("pointermove"), 0);
+  assert.equal(doc.listenerCount("pointerup"), 0);
+  assert.equal(doc.listenerCount("pointercancel"), 0);
+  assert.equal(win.listenerCount("blur"), 0);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].committed, false);
+  assert.equal(ends[0].moved, true);
+
+  // Subsequent drag works normally
+  handle.dispatch("pointerdown", { button: 0, pointerId: 3, clientX: 200 });
+  assert.equal(controller.isResizing(), true);
+  doc.dispatch("pointerup", { pointerId: 3 });
+  assert.equal(controller.isResizing(), false);
+  assert.equal(ends.length, 2);
+  assert.equal(ends[1].committed, true);
+  assert.equal(ends[1].moved, false);
+});
+
+test("column resize resets on window blur and ignores non-primary buttons", () => {
+  const handle = createFakeTarget();
+  const doc = createFakeTarget();
+  const win = createFakeTarget();
+  const ends = [];
+
+  const controller = bindColumnResize(handle, {
+    doc,
+    win,
+    onStart: () => ({}),
+    onEnd: (result) => ends.push(result)
+  });
+
+  handle.dispatch("pointerdown", { button: 2, pointerId: 1, clientX: 50 });
+  assert.equal(controller.isResizing(), false);
+
+  handle.dispatch("pointerdown", { button: 0, pointerId: 1, clientX: 50 });
+  assert.equal(controller.isResizing(), true);
+  win.dispatch("blur");
+  assert.equal(controller.isResizing(), false);
+  assert.equal(doc.listenerCount("pointermove"), 0);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].committed, false);
 });

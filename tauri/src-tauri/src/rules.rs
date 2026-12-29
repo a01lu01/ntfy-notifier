@@ -1,10 +1,27 @@
 use crate::otp::{extract_after_keyword, extract_digit_run, KEYWORD_WINDOW};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+pub const MAX_RULES_COUNT: usize = 100;
+pub const MAX_RULE_ID_BYTES: usize = 128;
+pub const MAX_RULE_NAME_BYTES: usize = 256;
+pub const MAX_KEYWORDS_PER_RULE: usize = 50;
+pub const MAX_KEYWORD_BYTES: usize = 128;
+pub const MIN_OTP_LENGTH: i64 = 1;
+pub const MAX_OTP_LENGTH: i64 = 20;
+pub const MAX_RULES_JSON_BYTES: usize = 64 * 1024;
+const TEMP_CREATE_ATTEMPTS: usize = 32;
+
+static RULES_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Rule {
     pub id: String,
@@ -54,33 +71,62 @@ fn rules_path() -> PathBuf {
 }
 
 pub fn load() -> Vec<Rule> {
+    let _guard = RULES_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    load_locked()
+}
+
+fn load_locked() -> Vec<Rule> {
     let path = rules_path();
-    if !path.exists() {
-        let rules = default_rules();
-        let _ = save(&rules);
-        return rules;
-    }
-    let raw = match fs::read_to_string(&path) {
-        Ok(r) => r,
-        Err(_) => return default_rules(),
-    };
-    let parsed: Vec<Rule> = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => {
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let backup = path.with_file_name(format!("rules.json.corrupt-{stamp}"));
-            let _ = fs::rename(&path, &backup);
+    let raw = match read_bounded(&path) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
             let rules = default_rules();
-            let _ = save(&rules);
+            let _ = write_rules(&path, &rules);
             return rules;
         }
+        Err(()) => return backup_and_reset(&path),
     };
-    parsed.into_iter().map(sanitize_rule).collect()
+    let parsed: Vec<Rule> = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(_) => return backup_and_reset(&path),
+    };
+    parsed
+        .into_iter()
+        .take(MAX_RULES_COUNT)
+        .map(sanitize_rule)
+        .collect()
+}
+
+fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut raw = Vec::with_capacity(MAX_RULES_JSON_BYTES.min(4 * 1024));
+    file.take((MAX_RULES_JSON_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| ())?;
+    if raw.len() > MAX_RULES_JSON_BYTES {
+        return Err(());
+    }
+    Ok(Some(raw))
+}
+
+fn backup_and_reset(path: &Path) -> Vec<Rule> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup = path.with_file_name(format!("rules.json.corrupt-{stamp}"));
+    let _ = fs::rename(path, &backup);
+    let rules = default_rules();
+    let _ = write_rules(path, &rules);
+    rules
 }
 
 fn sanitize_rule(mut rule: Rule) -> Rule {
-    rule.min_length = rule.min_length.max(1);
-    rule.max_length = rule.max_length.max(rule.min_length);
+    rule.min_length = rule.min_length.clamp(MIN_OTP_LENGTH, MAX_OTP_LENGTH);
+    rule.max_length = rule.max_length.clamp(rule.min_length, MAX_OTP_LENGTH);
     if !matches!(
         rule.match_mode.as_str(),
         "keyword_only" | "whole_text" | "both"
@@ -90,18 +136,165 @@ fn sanitize_rule(mut rule: Rule) -> Rule {
     rule
 }
 
-pub fn save(rules: &[Rule]) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(rules).map_err(|e| e.to_string())?;
-    let path = rules_path();
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+pub fn validate_rules(rules: &[Rule]) -> Result<(), String> {
+    if rules.len() > MAX_RULES_COUNT {
+        return Err(format!("规则数量超过上限（最多 {MAX_RULES_COUNT} 条）"));
     }
-    let tmp = path.with_extension("tmp");
-    let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-    drop(f);
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+
+    let mut seen_ids = HashSet::with_capacity(rules.len());
+    for (index, rule) in rules.iter().enumerate() {
+        let ordinal = index + 1;
+        if rule.id.trim().is_empty() || rule.id.len() > MAX_RULE_ID_BYTES || rule.id.contains('\0')
+        {
+            return Err(format!("第 {ordinal} 条规则 ID 无效"));
+        }
+        if !seen_ids.insert(rule.id.as_str()) {
+            return Err(format!("第 {ordinal} 条规则 ID 重复"));
+        }
+        if rule.name.trim().is_empty()
+            || rule.name.len() > MAX_RULE_NAME_BYTES
+            || rule.name.contains('\0')
+        {
+            return Err(format!(
+                "第 {ordinal} 条规则名称无效（不能为空且最多 {MAX_RULE_NAME_BYTES} 字节）"
+            ));
+        }
+        if rule.keywords.is_empty() || rule.keywords.len() > MAX_KEYWORDS_PER_RULE {
+            return Err(format!(
+                "第 {ordinal} 条规则关键词数量无效（需为 1 到 {MAX_KEYWORDS_PER_RULE} 个）"
+            ));
+        }
+        for keyword in &rule.keywords {
+            if keyword.trim().is_empty()
+                || keyword.len() > MAX_KEYWORD_BYTES
+                || keyword.contains('\0')
+            {
+                return Err(format!(
+                    "第 {ordinal} 条规则包含无效关键词（不能为空且最多 {MAX_KEYWORD_BYTES} 字节）"
+                ));
+            }
+        }
+        if rule.min_length < MIN_OTP_LENGTH
+            || rule.max_length > MAX_OTP_LENGTH
+            || rule.min_length > rule.max_length
+        {
+            return Err(format!(
+                "第 {ordinal} 条规则数字位数范围无效（需在 {MIN_OTP_LENGTH}-{MAX_OTP_LENGTH} 之间且最小位数不大于最大位数）"
+            ));
+        }
+        if !matches!(
+            rule.match_mode.as_str(),
+            "keyword_only" | "whole_text" | "both"
+        ) {
+            return Err(format!("第 {ordinal} 条规则匹配模式无效"));
+        }
+    }
+    Ok(())
 }
+
+pub fn save(rules: &[Rule]) -> Result<(), String> {
+    let _guard = RULES_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    validate_rules(rules)?;
+    write_rules(&rules_path(), rules)
+}
+
+fn write_rules(path: &Path, rules: &[Rule]) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(rules).map_err(|e| e.to_string())?;
+    if json.len() > MAX_RULES_JSON_BYTES {
+        return Err(format!(
+            "规则配置超过大小限制（最多 {MAX_RULES_JSON_BYTES} 字节）"
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "规则文件路径缺少父目录".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "规则文件路径缺少文件名".to_string())?;
+    let (temp_path, mut temp_file) = create_unique_temp(parent, file_name)?;
+
+    let result = (|| {
+        temp_file.write_all(&json).map_err(|e| e.to_string())?;
+        temp_file.flush().map_err(|e| e.to_string())?;
+        temp_file.sync_all().map_err(|e| e.to_string())?;
+        drop(temp_file);
+        atomic_replace(&temp_path, path)?;
+        sync_parent_best_effort(path);
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn create_unique_temp(parent: &Path, file_name: &OsStr) -> Result<(PathBuf, File), String> {
+    for _ in 0..TEMP_CREATE_ATTEMPTS {
+        let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = OsString::from(file_name);
+        temp_name.push(format!(".tmp-{}-{sequence}", std::process::id()));
+        let temp_path = parent.join(temp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("无法创建唯一的规则临时文件".to_string())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(temp_path: &Path, target: &Path) -> Result<(), String> {
+    fs::rename(temp_path, target).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+fn atomic_replace(temp_path: &Path, target: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::winbase::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+
+    let source: Vec<u16> = temp_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let destination: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent_best_effort(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
+            eprintln!("failed to sync rules directory: {error}");
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_best_effort(_path: &Path) {}
 
 #[cfg_attr(not(any(target_os = "windows", mobile, test)), allow(dead_code))]
 pub fn match_rule(text: &str, rule: &Rule) -> Option<String> {
@@ -273,5 +466,72 @@ mod tests {
             match_rule("验证码1234567890", &r).as_deref(),
             Some("1234567890")
         );
+    }
+
+    #[test]
+    fn save_allows_empty_rule_list() {
+        let _guard = unique_env();
+        save(&[]).unwrap();
+        assert!(load().is_empty());
+    }
+
+    #[test]
+    fn save_rejects_too_many_rules_and_preserves_existing_file() {
+        let _guard = unique_env();
+        let initial = vec![rule("keep", "保留规则", &["验证码"], 4, 6, "both", true)];
+        save(&initial).unwrap();
+
+        let too_many: Vec<Rule> = (0..=MAX_RULES_COUNT)
+            .map(|i| rule(&format!("r-{i}"), "规则", &["验证码"], 4, 6, "both", true))
+            .collect();
+        let err = save(&too_many).unwrap_err();
+        assert!(err.contains("规则数量超过上限"));
+        assert_eq!(load(), initial);
+    }
+
+    #[test]
+    fn save_rejects_invalid_rule_fields_and_oversized_payload() {
+        let _guard = unique_env();
+
+        assert!(save(&[rule("", "无ID", &["验证码"], 4, 6, "both", true)]).is_err());
+        assert!(save(&[
+            rule("dup", "A", &["验证码"], 4, 6, "both", true),
+            rule("dup", "B", &["OTP"], 4, 6, "both", true),
+        ])
+        .is_err());
+        assert!(save(&[rule("a", "  ", &["验证码"], 4, 6, "both", true)]).is_err());
+        assert!(save(&[rule("a", "空词", &[], 4, 6, "both", true)]).is_err());
+        assert!(save(&[rule("a", "空白词", &[" "], 4, 6, "both", true)]).is_err());
+        assert!(save(&[rule("a", "长度越界", &["验证码"], 1, 21, "both", true)]).is_err());
+        assert!(save(&[rule("a", "长度倒挂", &["验证码"], 8, 4, "both", true)]).is_err());
+        assert!(save(&[rule("a", "模式非法", &["验证码"], 4, 6, "bogus", true)]).is_err());
+        assert!(save(&[rule("a", "含空字符\0", &["验证码"], 4, 6, "both", true)]).is_err());
+
+        let huge_keywords: Vec<String> = (0..MAX_KEYWORDS_PER_RULE)
+            .map(|i| format!("{i:02}-{}", "k".repeat(MAX_KEYWORD_BYTES - 3)))
+            .collect();
+        let oversized: Vec<Rule> = (0..20)
+            .map(|i| Rule {
+                id: format!("big-{i}"),
+                name: format!("大规则-{i}"),
+                keywords: huge_keywords.clone(),
+                min_length: 4,
+                max_length: 6,
+                match_mode: "both".to_string(),
+                enabled: true,
+            })
+            .collect();
+        let err = save(&oversized).unwrap_err();
+        assert!(err.contains("规则配置超过大小限制"));
+    }
+
+    #[test]
+    fn load_recovers_from_oversized_file() {
+        let _guard = unique_env();
+        std::fs::create_dir_all(rules_path().parent().unwrap()).unwrap();
+        std::fs::write(rules_path(), vec![b'x'; MAX_RULES_JSON_BYTES + 1]).unwrap();
+        let loaded = load();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "默认规则");
     }
 }

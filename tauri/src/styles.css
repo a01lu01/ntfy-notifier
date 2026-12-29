@@ -88,14 +88,26 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
   padding: 9px 12px;
+  border: none;
   border-radius: 6px;
+  background: transparent;
   color: var(--text);
+  font-size: inherit;
+  text-align: left;
   cursor: pointer;
   user-select: none;
 }
 
 .nav-item:hover { background: var(--hover); }
+.nav-item:focus-visible,
+.btn:focus-visible,
+.seg-btn:focus-visible,
+.password-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 .nav-item.active {
   background: var(--selected);
@@ -128,7 +140,8 @@ html, body {
 }
 
 .field input[type="text"],
-.field input[type="password"] {
+.field input[type="password"],
+.field input[type="number"] {
   width: 100%;
   padding: 7px 10px;
   font-size: 14px;
@@ -141,6 +154,7 @@ html, body {
 }
 
 .field input:focus { border-color: var(--accent); }
+.field input:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
 
 .password-wrap { position: relative; }
 
@@ -242,6 +256,10 @@ html, body {
 
 .switch input:checked + .slider { background: var(--accent); }
 .switch input:checked + .slider::before { transform: translateX(18px); }
+.switch input:focus-visible + .slider {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 .card a { color: var(--accent-text); text-decoration: none; }
 .card a:hover { text-decoration: underline; }

@@ -71,6 +71,17 @@ test("validateRule rejects non-positive lengths", () => {
   assert.equal(validateRule(rule), "数字位数必须是正整数");
 });
 
+test("validateRule rejects lengths above maximum", () => {
+  const rule = {
+    ...newRule(),
+    name: "规则",
+    keywords: ["验证码"],
+    min_length: 4,
+    max_length: 21
+  };
+  assert.equal(validateRule(rule), "数字位数不能超过 20 位");
+});
+
 test("validateRule accepts valid rule", () => {
   const rule = { ...newRule(), name: "规则", keywords: ["验证码"] };
   assert.equal(validateRule(rule), null);

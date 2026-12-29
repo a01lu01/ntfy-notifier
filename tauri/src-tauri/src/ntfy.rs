@@ -73,18 +73,18 @@ impl SubscriptionSink for TauriSink {
             if self.config.auto_copy_otp {
                 let rule_list = rules::load();
                 if let Some(otp) = rules::find_otp(&message.message, &rule_list) {
-                    let app = self.app.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         if let Err(error) = clipboard::copy_text(&otp) {
                             eprintln!("[ntfy] 验证码复制失败：{error}");
                         }
-                        let _ = app.emit("history-updated", ());
                     });
                 }
             }
             let title = windows_notification_preview(&message.title, 128);
             let body = windows_notification_preview(&message.message, 512);
-            notify::show(&title, &body, "ntfy-Notifier");
+            tauri::async_runtime::spawn_blocking(move || {
+                notify::show(&title, &body, "ntfy-Notifier");
+            });
         }
 
         let _ = self.app.emit("history-updated", ());

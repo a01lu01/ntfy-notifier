@@ -1,3 +1,6 @@
+export const MIN_OTP_LENGTH = 1;
+export const MAX_OTP_LENGTH = 20;
+
 export const MATCH_MODE_LABELS = {
   keyword_only: "关键词后",
   whole_text: "全文",
@@ -36,8 +39,11 @@ export function validateRule(rule) {
   }
   const min = Number(rule.min_length);
   const max = Number(rule.max_length);
-  if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < 1) {
+  if (!Number.isInteger(min) || !Number.isInteger(max) || min < MIN_OTP_LENGTH || max < MIN_OTP_LENGTH) {
     return "数字位数必须是正整数";
+  }
+  if (min > MAX_OTP_LENGTH || max > MAX_OTP_LENGTH) {
+    return `数字位数不能超过 ${MAX_OTP_LENGTH} 位`;
   }
   if (min > max) return "最小位数不能大于最大位数";
   return null;

@@ -208,14 +208,41 @@ fn save_ui_state(
     Ok(ui_state::load())
 }
 
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct SaveRuleInput {
+    id: String,
+    name: String,
+    keywords: Vec<String>,
+    min_length: i64,
+    max_length: i64,
+    match_mode: String,
+    enabled: bool,
+}
+
+impl From<SaveRuleInput> for rules::Rule {
+    fn from(input: SaveRuleInput) -> Self {
+        Self {
+            id: input.id,
+            name: input.name,
+            keywords: input.keywords,
+            min_length: input.min_length,
+            max_length: input.max_length,
+            match_mode: input.match_mode,
+            enabled: input.enabled,
+        }
+    }
+}
+
 #[tauri::command]
 fn get_rules() -> Vec<rules::Rule> {
     rules::load()
 }
 
 #[tauri::command]
-fn save_rules(rules: Vec<crate::rules::Rule>) -> Result<Vec<crate::rules::Rule>, String> {
-    crate::rules::save(&rules)?;
+fn save_rules(rules: Vec<SaveRuleInput>) -> Result<Vec<rules::Rule>, String> {
+    let validated: Vec<rules::Rule> = rules.into_iter().map(Into::into).collect();
+    crate::rules::save(&validated)?;
     Ok(crate::rules::load())
 }
 
@@ -612,5 +639,50 @@ mod save_config_input_tests {
 
         assert!(error.contains("配置请求超过大小限制"));
         assert!(!error.contains(&"\u{1}".repeat(16)));
+    }
+}
+
+#[cfg(test)]
+mod save_rule_input_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn sample_rule_json() -> Value {
+        json!({
+            "id": "rule-1",
+            "name": "默认规则",
+            "keywords": ["验证码", "OTP"],
+            "min_length": 4,
+            "max_length": 8,
+            "match_mode": "both",
+            "enabled": true
+        })
+    }
+
+    #[test]
+    fn save_rule_input_requires_all_fields() {
+        let mut value = sample_rule_json();
+        value.as_object_mut().unwrap().remove("match_mode");
+
+        let error = serde_json::from_value::<SaveRuleInput>(value).unwrap_err();
+        assert!(error.to_string().contains("missing field `match_mode`"));
+    }
+
+    #[test]
+    fn save_rule_input_rejects_unknown_fields() {
+        let mut value = sample_rule_json();
+        value["extra"] = json!("nope");
+
+        let error = serde_json::from_value::<SaveRuleInput>(value).unwrap_err();
+        assert!(error.to_string().contains("unknown field `extra`"));
+    }
+
+    #[test]
+    fn save_rule_input_converts_to_rule() {
+        let input: SaveRuleInput = serde_json::from_value(sample_rule_json()).unwrap();
+        let rule: rules::Rule = input.into();
+        assert_eq!(rule.id, "rule-1");
+        assert_eq!(rule.keywords, vec!["验证码", "OTP"]);
+        assert!(rules::validate_rules(&[rule]).is_ok());
     }
 }

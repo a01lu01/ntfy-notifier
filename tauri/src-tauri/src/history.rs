@@ -141,9 +141,13 @@ impl SqliteSubscriptionStore {
     }
 }
 
+fn lock_history() -> std::sync::MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl SubscriptionStore for SqliteSubscriptionStore {
     fn load_cursor(&self, key: &SubscriptionKey) -> Result<Option<String>, String> {
-        let _guard = LOCK.lock().unwrap();
+        let _guard = lock_history();
         let conn = open()?;
         let cursor = conn
             .query_row(
@@ -166,7 +170,7 @@ impl SubscriptionStore for SqliteSubscriptionStore {
         message: &SubscriptionMessage,
         generation: &GenerationGuard,
     ) -> Result<StoreCommit, String> {
-        let _guard = LOCK.lock().unwrap();
+        let _guard = lock_history();
         if !generation.is_current() {
             return Ok(StoreCommit::StaleGeneration);
         }
@@ -175,7 +179,7 @@ impl SubscriptionStore for SqliteSubscriptionStore {
 }
 
 pub fn get_messages(limit: usize) -> Vec<HistoryItem> {
-    let _guard = LOCK.lock().unwrap();
+    let _guard = lock_history();
     let conn = match open() {
         Ok(c) => c,
         Err(_) => return Vec::new(),
@@ -212,9 +216,8 @@ pub fn get_messages(limit: usize) -> Vec<HistoryItem> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn get_history_revision() -> Result<i64, String> {
-    let _guard = LOCK.lock().unwrap();
+    let _guard = lock_history();
     let conn = open()?;
     let revision = conn
         .query_row(
@@ -231,7 +234,7 @@ pub fn get_history_revision() -> Result<i64, String> {
 }
 
 pub fn clear_history() -> Result<(), String> {
-    let _guard = LOCK.lock().unwrap();
+    let _guard = lock_history();
     let mut conn = open()?;
     let transaction = conn.transaction().map_err(|error| error.to_string())?;
     // 清空可见历史不得删除订阅游标，否则重连会重复提醒旧消息。

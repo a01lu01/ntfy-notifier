@@ -78,12 +78,32 @@ internal class BootRequestGate {
   fun hasStickyRequest(): Boolean = stickyRequestSeen.get()
 }
 
+internal class AlertNotificationSlotPool(
+  private val baseId: Int = NotificationService.ALERT_ID_BASE,
+  private val maxActive: Int = NotificationService.MAX_ACTIVE_ALERTS
+) {
+  init {
+    require(maxActive > 0) { "maxActive must be positive" }
+  }
+
+  private val cursor = AtomicInteger(0)
+
+  fun allocate(): Int {
+    val slot = (cursor.getAndIncrement() and Int.MAX_VALUE) % maxActive
+    return baseId + slot
+  }
+}
+
 class NotificationService : Service(), SubscriberEventSink {
 
   companion object {
     const val CHANNEL_LATEST = "ntfy-latest-v2"
     const val CHANNEL_ALERTS = "ntfy-alerts-v2"
     const val NOTIFICATION_ID_LATEST = 1001
+    const val NOTIFICATION_ID_ALERTS_SUMMARY = 1002
+    const val GROUP_KEY_ALERTS = "app.ntfy.notifier.ALERTS"
+    const val ALERT_ID_BASE = 2000
+    const val MAX_ACTIVE_ALERTS = 20
     const val ACTION_START = "app.ntfy.notifier.START"
     const val ACTION_RECONFIGURE = "app.ntfy.notifier.RECONFIGURE"
     internal const val ACTION_BOOT = "app.ntfy.notifier.BOOT"
@@ -126,7 +146,7 @@ class NotificationService : Service(), SubscriberEventSink {
   private val currentServiceSession = AtomicLong(0)
   private val callbacksEnabled = AtomicBoolean(false)
   private val nativeActive = AtomicBoolean(false)
-  private val nextAlertId = AtomicInteger(2000)
+  private val alertSlots = AlertNotificationSlotPool()
   private val stickyActivation = StickyActivationGate()
   private val bootRequestGate = BootRequestGate()
   private val stopRequested = AtomicBoolean(false)
@@ -598,9 +618,7 @@ class NotificationService : Service(), SubscriberEventSink {
   }
 
   private fun postAlert(title: String, message: String, otp: String?) {
-    val alertId = nextAlertId.updateAndGet { current ->
-      if (current == Int.MAX_VALUE) 2000 else current + 1
-    }
+    val alertId = alertSlots.allocate()
     val user = Person.Builder().setName("ntfy").build()
     val sender = Person.Builder().setName(title).build()
     val style = NotificationCompat.MessagingStyle(user)
@@ -617,13 +635,30 @@ class NotificationService : Service(), SubscriberEventSink {
       .setContentText(message)
       .setAutoCancel(true)
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+      .setGroup(GROUP_KEY_ALERTS)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
       .setContentIntent(mainActivityIntent())
       .setStyle(style)
     otp?.let { code ->
       builder.addAction(0, "复制验证码", copyOtpIntent(code, alertId))
     }
+    val summary = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+      .setSmallIcon(R.drawable.ic_stat_ntfy)
+      .setContentTitle("ntfy 推送提醒")
+      .setContentText(title)
+      .setAutoCancel(true)
+      .setSilent(true)
+      .setOnlyAlertOnce(true)
+      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+      .setGroup(GROUP_KEY_ALERTS)
+      .setGroupSummary(true)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setContentIntent(mainActivityIntent())
+      .build()
     try {
-      getSystemService(NotificationManager::class.java).notify(alertId, builder.build())
+      val manager = getSystemService(NotificationManager::class.java)
+      manager.notify(alertId, builder.build())
+      manager.notify(NOTIFICATION_ID_ALERTS_SUMMARY, summary)
     } catch (_: SecurityException) {
       // Android 13+ may deny POST_NOTIFICATIONS; subscription persistence remains unaffected.
     }

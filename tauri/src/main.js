@@ -8,7 +8,7 @@ import {
   moveInArray,
   resizeColumnBoundary
 } from "./table-model.js";
-import { columnDragOptions } from "./table-drag.js";
+import { bindColumnResize, columnDragOptions } from "./table-drag.js";
 import {
   newRule,
   parseKeywords,
@@ -75,9 +75,11 @@ async function alertBox(message, title) {
 
 function buildNav() {
   const nav = el("nav");
+  nav.setAttribute("aria-label", "主导航");
   nav.innerHTML = "";
   for (const page of PAGES) {
-    const item = document.createElement("div");
+    const item = document.createElement("button");
+    item.type = "button";
     item.className = "nav-item";
     item.dataset.page = page.id;
     item.textContent = page.label;
@@ -94,7 +96,13 @@ function switchPage(id) {
   for (const page of PAGES) {
     el(`page-${page.id}`).hidden = page.id !== id;
     const item = document.querySelector(`.nav-item[data-page="${page.id}"]`);
-    item.classList.toggle("active", page.id === id);
+    const isActive = page.id === id;
+    item.classList.toggle("active", isActive);
+    if (isActive) {
+      item.setAttribute("aria-current", "page");
+    } else {
+      item.removeAttribute("aria-current");
+    }
   }
   if (id === "push" && !historyPoller) refreshPush();
   if (id === "rules") refreshRules();
@@ -133,12 +141,15 @@ function renderPushMessages(messages) {
       : COLUMNS.map((c) => c.id);
   for (const m of messages) {
     const tr = document.createElement("tr");
+    tr.title = "双击复制消息内容";
     for (const value of cellValuesForOrder(order, m)) {
       const td = document.createElement("td");
       td.textContent = value;
       tr.appendChild(td);
     }
-    tr.addEventListener("dblclick", () => navigator.clipboard.writeText(m.message || ""));
+    tr.addEventListener("dblclick", () => {
+      navigator.clipboard?.writeText?.(m.message || "").catch(() => {});
+    });
     tbody.appendChild(tr);
   }
 }
@@ -148,8 +159,8 @@ function buildPushPage() {
   page.innerHTML = `
     <div class="page-title">推送</div>
     <div class="toolbar">
-      <button class="btn btn-secondary" id="btn-refresh">刷新</button>
-      <button class="btn btn-secondary" id="btn-clear">清空</button>
+      <button type="button" class="btn btn-secondary" id="btn-refresh">刷新</button>
+      <button type="button" class="btn btn-secondary" id="btn-clear">清空</button>
     </div>
     <div class="table-wrap">
       <table id="push-table" hidden>
@@ -191,51 +202,49 @@ function makeTableSortable() {
     // 右侧列宽拖柄（与列排序互不干扰）
     const handle = document.createElement("span");
     handle.className = "resize-handle";
+    handle.setAttribute("aria-hidden", "true");
     th.appendChild(handle);
-    let resizing = false;
-    const startResize = (e) => {
-      if (resizing) return;
-      resizing = true;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      const id = th.dataset.col;
-      const nextTh = th.nextElementSibling;
-      const nextId = nextTh?.dataset.col ?? null;
-      const startX = e.clientX;
-      const startW = th.getBoundingClientRect().width;
-      const startNext = nextTh ? nextTh.getBoundingClientRect().width : null;
-      const minCurrent = MIN_COLUMN_WIDTHS[id] ?? 80;
-      const minNext = nextId ? MIN_COLUMN_WIDTHS[nextId] ?? 80 : null;
-      const onMove = (ev) => {
-        if (!resizing) return;
+    bindColumnResize(handle, {
+      onStart: (e) => {
+        const id = th.dataset.col;
+        const nextTh = th.nextElementSibling;
+        const nextId = nextTh?.dataset.col ?? null;
+        return {
+          id,
+          nextTh,
+          nextId,
+          startX: e.clientX,
+          startW: th.getBoundingClientRect().width,
+          startNext: nextTh ? nextTh.getBoundingClientRect().width : null,
+          minCurrent: MIN_COLUMN_WIDTHS[id] ?? 80,
+          minNext: nextId ? MIN_COLUMN_WIDTHS[nextId] ?? 80 : null
+        };
+      },
+      onMove: (ev, s) => {
+        if (!s) return;
         const { current, next } = resizeColumnBoundary(
-          startW,
-          startNext,
-          ev.clientX - startX,
-          minCurrent,
-          minNext
+          s.startW,
+          s.startNext,
+          ev.clientX - s.startX,
+          s.minCurrent,
+          s.minNext
         );
         th.style.width = `${Math.round(current)}px`;
-        if (nextTh && next != null) {
-          nextTh.style.width = `${Math.round(next)}px`;
+        if (s.nextTh && next != null) {
+          s.nextTh.style.width = `${Math.round(next)}px`;
         }
         if (!uiState) uiState = { column_order: [], column_widths: {} };
-        uiState.column_widths[id] = Math.round(current);
-        if (nextId && next != null) {
-          uiState.column_widths[nextId] = Math.round(next);
+        uiState.column_widths[s.id] = Math.round(current);
+        if (s.nextId && next != null) {
+          uiState.column_widths[s.nextId] = Math.round(next);
         }
-      };
-      const onUp = () => {
-        resizing = false;
-        document.removeEventListener("pointermove", onMove);
-        document.removeEventListener("pointerup", onUp);
-        persistColumns();
-      };
-      document.addEventListener("pointermove", onMove);
-      document.addEventListener("pointerup", onUp);
-    };
-    handle.addEventListener("pointerdown", startResize);
-    handle.addEventListener("mousedown", startResize);
+      },
+      onEnd: ({ committed, moved }) => {
+        if (committed || moved) {
+          persistColumns();
+        }
+      }
+    });
   });
 
   Sortable.create(
@@ -257,7 +266,11 @@ async function persistColumns() {
   if (!table) return;
   const order = Array.from(table.tHead.rows[0].cells).map((th) => th.dataset.col);
   const widths = uiState?.column_widths || {};
-  uiState = await invoke("save_ui_state", { order, widths });
+  try {
+    uiState = await invoke("save_ui_state", { order, widths });
+  } catch (error) {
+    console.error("save_ui_state failed", error);
+  }
 }
 
 /* ---------- 规则页 ---------- */
@@ -272,52 +285,61 @@ function escapeHtml(s) {
   })[c]);
 }
 
+function setSegmentedValue(container, value) {
+  container.dataset.value = value;
+  container.querySelectorAll(".seg-btn").forEach((btn) => {
+    const active = btn.dataset.value === value;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
 function buildRulesPage() {
   const page = el("page-rules");
   page.innerHTML = `
     <div class="page-title">规则</div>
     <div class="page-subtitle">按列表顺序匹配，优先命中生效 · 总开关在设置页</div>
     <div class="toolbar">
-      <button class="btn btn-primary" id="btn-add-rule">添加规则</button>
+      <button type="button" class="btn btn-primary" id="btn-add-rule">添加规则</button>
     </div>
     <div class="card" id="rule-editor" hidden>
       <h3 id="rule-editor-title">新建规则</h3>
       <div class="field">
-        <label>规则名称</label>
+        <label for="rule-name">规则名称</label>
         <input type="text" id="rule-name" placeholder="如：银行验证码">
       </div>
       <div class="field">
-        <label>触发关键词</label>
+        <label for="rule-keywords">触发关键词</label>
         <input type="text" id="rule-keywords" placeholder="多个关键词用逗号分隔，如：验证码, OTP">
       </div>
       <div class="row">
         <div class="field">
-          <label>最小位数</label>
+          <label for="rule-min">最小位数</label>
           <input type="number" id="rule-min" min="1" max="20">
         </div>
         <div class="field">
-          <label>最大位数</label>
+          <label for="rule-max">最大位数</label>
           <input type="number" id="rule-max" min="1" max="20">
         </div>
       </div>
       <div class="field">
-        <label>匹配模式</label>
-        <div class="segmented" id="rule-mode" data-value="both">
-          <button type="button" class="seg-btn" data-value="keyword_only">关键词后</button>
-          <button type="button" class="seg-btn" data-value="whole_text">全文</button>
-          <button type="button" class="seg-btn" data-value="both">关键词后+全文回退</button>
+        <label id="rule-mode-label">匹配模式</label>
+        <div class="segmented" id="rule-mode" data-value="both" role="group" aria-labelledby="rule-mode-label">
+          <button type="button" class="seg-btn" data-value="keyword_only" aria-pressed="false">关键词后</button>
+          <button type="button" class="seg-btn" data-value="whole_text" aria-pressed="false">全文</button>
+          <button type="button" class="seg-btn" data-value="both" aria-pressed="true">关键词后+全文回退</button>
         </div>
       </div>
       <div class="switch-row">
-        <span>激活此规则</span>
+        <label for="rule-enabled">激活此规则</label>
         <label class="switch">
           <input type="checkbox" id="rule-enabled" checked>
           <span class="slider"></span>
         </label>
       </div>
       <div class="toolbar" style="justify-content:flex-end">
-        <button class="btn btn-secondary" id="btn-rule-cancel">取消</button>
-        <button class="btn btn-primary" id="btn-rule-save">保存</button>
+        <button type="button" class="btn btn-secondary" id="btn-rule-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="btn-rule-save">保存</button>
       </div>
     </div>
     <div class="rule-list" id="rule-list" hidden></div>
@@ -329,10 +351,7 @@ function buildRulesPage() {
   el("btn-rule-save").addEventListener("click", saveRuleFromForm);
   el("rule-mode").querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      el("rule-mode").dataset.value = btn.dataset.value;
-      el("rule-mode").querySelectorAll(".seg-btn").forEach((b) => {
-        b.classList.toggle("active", b === btn);
-      });
+      setSegmentedValue(el("rule-mode"), btn.dataset.value);
     });
   });
   makeRuleListSortable();
@@ -348,18 +367,18 @@ function renderRules() {
     row.className = "rule-row" + (rule.enabled ? "" : " off");
     row.dataset.id = rule.id;
     row.innerHTML = `
-      <span class="rule-drag-handle">≡</span>
+      <span class="rule-drag-handle" aria-hidden="true">≡</span>
       <div class="rule-main">
         <div class="rule-name">${escapeHtml(rule.name)}</div>
         <div class="rule-summary">${escapeHtml(ruleSummary(rule))}</div>
       </div>
       <label class="switch">
-        <input type="checkbox" class="rule-toggle" ${rule.enabled ? "checked" : ""}>
+        <input type="checkbox" class="rule-toggle" aria-label="启用规则 ${escapeHtml(rule.name)}" ${rule.enabled ? "checked" : ""}>
         <span class="slider"></span>
       </label>
       <div class="rule-actions">
-        <button class="btn btn-secondary rule-edit">编辑</button>
-        <button class="btn btn-danger rule-delete">删除</button>
+        <button type="button" class="btn btn-secondary rule-edit">编辑</button>
+        <button type="button" class="btn btn-danger rule-delete">删除</button>
       </div>
     `;
     row.querySelector(".rule-toggle").addEventListener("change", (e) =>
@@ -388,8 +407,7 @@ function makeRuleListSortable() {
         .map((row) => byId.get(row.dataset.id))
         .filter(Boolean);
       if (ordered.length === rules.length) {
-        rules = ordered;
-        await persistRules();
+        await persistRules(ordered);
         renderRules();
       }
     }
@@ -401,13 +419,24 @@ async function refreshRules() {
   renderRules();
 }
 
-async function persistRules() {
-  rules = await invoke("save_rules", { rules });
+async function persistRules(nextRules) {
+  try {
+    rules = await invoke("save_rules", { rules: nextRules });
+    return true;
+  } catch (error) {
+    await alertBox(`保存规则失败：${String(error)}`, "无法保存规则");
+    try {
+      rules = await invoke("get_rules");
+    } catch {
+      // Retain existing memory snapshot if reload also fails.
+    }
+    return false;
+  }
 }
 
 async function toggleRule(id, enabled) {
-  rules = rules.map((r) => (r.id === id ? { ...r, enabled } : r));
-  await persistRules();
+  const nextRules = rules.map((r) => (r.id === id ? { ...r, enabled } : r));
+  await persistRules(nextRules);
   renderRules();
 }
 
@@ -415,8 +444,8 @@ async function deleteRule(id) {
   const rule = rules.find((r) => r.id === id);
   if (!rule) return;
   if (!(await confirmBox(`确定删除规则"${rule.name}"？此操作不可恢复。`, "删除规则"))) return;
-  rules = rules.filter((r) => r.id !== id);
-  await persistRules();
+  const nextRules = rules.filter((r) => r.id !== id);
+  await persistRules(nextRules);
   renderRules();
 }
 
@@ -428,10 +457,7 @@ function openEditor(rule) {
   el("rule-min").value = rule ? rule.min_length : 4;
   el("rule-max").value = rule ? rule.max_length : 8;
   const mode = rule ? rule.match_mode : "both";
-  el("rule-mode").dataset.value = mode;
-  el("rule-mode").querySelectorAll(".seg-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.value === mode);
-  });
+  setSegmentedValue(el("rule-mode"), mode);
   el("rule-enabled").checked = rule ? rule.enabled : true;
   el("rule-editor").hidden = false;
 }
@@ -455,13 +481,12 @@ async function saveRuleFromForm() {
     await alertBox(error, "无法保存规则");
     return;
   }
-  if (draft) {
-    rules = rules.map((r) => (r.id === draft.id ? rule : r));
-  } else {
-    rules.push(rule);
+  const nextRules = draft
+    ? rules.map((r) => (r.id === draft.id ? rule : r))
+    : [...rules, rule];
+  if (await persistRules(nextRules)) {
+    closeEditor();
   }
-  await persistRules();
-  closeEditor();
   renderRules();
 }
 
@@ -478,12 +503,10 @@ function fillSettings() {
   el("set-password").value = draft.password;
   el("set-password").type = password.inputType;
   el("toggle-password").textContent = password.toggleLabel;
+  el("toggle-password").setAttribute("aria-pressed", "false");
   el("set-topic").value = draft.topic;
   el("set-allow-insecure-http").checked = draft.allowInsecureHttp;
-  el("set-theme").dataset.value = draft.themeMode;
-  el("set-theme").querySelectorAll(".seg-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.value === draft.themeMode);
-  });
+  setSegmentedValue(el("set-theme"), draft.themeMode);
   el("set-autostart").checked = draft.autoStart;
   el("set-autocopy").checked = draft.autoCopyOtp;
   document.documentElement.dataset.theme = resolvedTheme;
@@ -500,20 +523,20 @@ function buildSettingsPage() {
     <div class="page-subtitle">配置 ntfy-Notifier 连接参数</div>
     <div class="card">
       <h3>连接</h3>
-      <div class="field"><label>服务器地址</label><input type="text" id="set-server" placeholder="https://..."></div>
+      <div class="field"><label for="set-server">服务器地址</label><input type="text" id="set-server" placeholder="https://..."></div>
       <div class="row">
-        <div class="field"><label>用户名</label><input type="text" id="set-username"></div>
+        <div class="field"><label for="set-username">用户名</label><input type="text" id="set-username"></div>
         <div class="field">
-          <label>密码</label>
+          <label for="set-password">密码</label>
           <div class="password-wrap">
             <input type="password" id="set-password" autocomplete="off">
-            <button type="button" class="password-toggle" id="toggle-password">显示</button>
+            <button type="button" class="password-toggle" id="toggle-password" aria-pressed="false">显示</button>
           </div>
         </div>
       </div>
-      <div class="field"><label>主题</label><input type="text" id="set-topic" placeholder="your-topic"></div>
+      <div class="field"><label for="set-topic">主题</label><input type="text" id="set-topic" placeholder="your-topic"></div>
       <div class="switch-row">
-        <span>允许远程不安全 HTTP</span>
+        <label for="set-allow-insecure-http">允许远程不安全 HTTP</label>
         <label class="switch">
           <input type="checkbox" id="set-allow-insecure-http">
           <span class="slider"></span>
@@ -523,22 +546,22 @@ function buildSettingsPage() {
     <div class="card">
       <h3>行为</h3>
       <div class="field">
-        <label>界面主题</label>
-        <div class="segmented" id="set-theme" data-value="system">
-          <button type="button" class="seg-btn" data-value="system">跟随系统</button>
-          <button type="button" class="seg-btn" data-value="light">浅色</button>
-          <button type="button" class="seg-btn" data-value="dark">深色</button>
+        <label id="set-theme-label">界面主题</label>
+        <div class="segmented" id="set-theme" data-value="system" role="group" aria-labelledby="set-theme-label">
+          <button type="button" class="seg-btn" data-value="system" aria-pressed="true">跟随系统</button>
+          <button type="button" class="seg-btn" data-value="light" aria-pressed="false">浅色</button>
+          <button type="button" class="seg-btn" data-value="dark" aria-pressed="false">深色</button>
         </div>
       </div>
       <div class="switch-row">
-        <span>开机自启动</span>
+        <label for="set-autostart">开机自启动</label>
         <label class="switch">
           <input type="checkbox" id="set-autostart">
           <span class="slider"></span>
         </label>
       </div>
       <div class="switch-row">
-        <span>收到短信时自动复制验证码到剪贴板</span>
+        <label for="set-autocopy">收到短信时自动复制验证码到剪贴板</label>
         <label class="switch">
           <input type="checkbox" id="set-autocopy">
           <span class="slider"></span>
@@ -546,8 +569,8 @@ function buildSettingsPage() {
       </div>
     </div>
     <div class="toolbar" style="justify-content:flex-end">
-      <button class="btn btn-secondary" id="btn-cancel">取消</button>
-      <button class="btn btn-primary" id="btn-save">保存</button>
+      <button type="button" class="btn btn-secondary" id="btn-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-save">保存</button>
     </div>
   `;
   el("btn-cancel").addEventListener("click", restoreSavedSettings);
@@ -556,6 +579,7 @@ function buildSettingsPage() {
     const show = input.type === "password";
     input.type = show ? "text" : "password";
     el("toggle-password").textContent = show ? "隐藏" : "显示";
+    el("toggle-password").setAttribute("aria-pressed", show ? "true" : "false");
   });
   el("btn-save").addEventListener("click", async () => {
     const themeMode = el("set-theme").dataset.value || "system";
@@ -603,10 +627,7 @@ function buildSettingsPage() {
   });
   el("set-theme").querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      el("set-theme").dataset.value = btn.dataset.value;
-      el("set-theme").querySelectorAll(".seg-btn").forEach((b) => {
-        b.classList.toggle("active", b === btn);
-      });
+      setSegmentedValue(el("set-theme"), btn.dataset.value);
       // 即时预览主题
       document.documentElement.dataset.theme = resolveTheme(
         btn.dataset.value,
