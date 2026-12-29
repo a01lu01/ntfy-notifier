@@ -26,15 +26,13 @@ Windows 系统托盘 / Android 常驻通知工具，订阅 ntfy 消息并弹出�
 
 <https://github.com/a01lu01/ntfy-notifier/releases>
 
-**当前发布版为 `v1.0.0`**，包含两个 Windows 附件：
+**当前发布版为 `v1.1.10`**，包含以下附件：
 
-- `ntfy-notifier.exe`：便携版，直接运行
-- `ntfy-Notifier_1.0.0_x64-setup.exe`：NSIS 安装包
+- `ntfy-notifier.exe`：Windows 便携版，直接运行
+- `ntfy-Notifier_1.1.10_x64-setup.exe`：Windows NSIS 安装包
+- `ntfy-Notifier_1.1.10_universal.apk`：Android 通用 APK（含全 ABI）
 
-> 自 1.0.0 之后仓库已迭代到 1.1.9，修复了 Windows 开机自启、表格交互等问题，但尚未发布对应的 Release。
-> 需要最新版本请按下方「打包」章节从源码构建。
-
-Android 版目前只提供源码构建方式（见「Android 构建」），未随 Release 分发 APK。
+如需从源码自行构建，请参考下方「打包」与「Android 构建」章节。
 
 ## 开发环境
 
@@ -81,7 +79,7 @@ npm run tauri build
 产物：
 
 - 便携版：`tauri/src-tauri/target/release/ntfy-notifier.exe`
-- 安装包：`tauri/src-tauri/target/release/bundle/nsis/ntfy-Notifier_1.1.9_x64-setup.exe`
+- 安装包：`tauri/src-tauri/target/release/bundle/nsis/ntfy-Notifier_1.1.10_x64-setup.exe`
 
 ## Android 构建
 
