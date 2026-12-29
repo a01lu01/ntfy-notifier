@@ -32,7 +32,151 @@ Windows 系统托盘 / Android 常驻通知工具，订阅 ntfy 消息并弹出�
 - `ntfy-Notifier_1.1.10_x64-setup.exe`：Windows NSIS 安装包
 - `ntfy-Notifier_1.1.10_universal.apk`：Android 通用 APK（含全 ABI）
 
-如需从源码自行构建，请参考下方「打包」与「Android 构建」章节。
+> **Android 安装说明**：当前发布版 APK 使用项目默认的 debug 签名，首次安装时系统可能会提示"未知来源"；如未来切换为正式签名版本，升级前需先备份配置并卸载旧版。
+
+如需从源码自行构建，请参考下方「开发环境」「打包」与「Android 构建」章节。
+
+## 快速上手与 ntfy 服务端部署
+
+ntfy-Notifier 是 [ntfy](https://ntfy.sh/) 的客户端，使用前需要准备一个可访问的 ntfy 服务端。
+
+### 1. 选择或部署 ntfy 服务端
+
+#### 方式 A：使用官方公共服务（仅适合快速体验）
+
+直接将客户端「服务器地址」填为 `https://ntfy.sh`，主题填一个足够长且随机的名称（如 `my-alerts-9f3a8c2e`），用户名与密码留空即可体验。
+
+> **隐私提醒**：官方公共服务默认无需鉴权，任何人只要知道主题名即可订阅或发送消息。**如需接收短信验证码或个人敏感通知，强烈建议采用下方方式 B 自建带鉴权的私有服务端。**
+
+#### 方式 B：自建私有 ntfy 服务端（推荐）
+
+以下以域名 `https://ntfy.example.com` 为例，开启强制鉴权与 HTTPS。
+
+**① 准备服务端配置文件 `server.yml`**
+
+```yaml
+listen-http: "127.0.0.1:8080"
+base-url: "https://ntfy.example.com"
+auth-file: "/etc/ntfy/auth.db"
+auth-default-access: "deny"
+```
+
+- `listen-http` 仅监听本机回环地址，由反向代理统一提供 HTTPS 接入。
+- `auth-default-access: "deny"` 禁止匿名读写，所有订阅与推送都必须通过账号验证。
+
+**② 启动 ntfy 服务（任选一种）**
+
+- **Docker Compose（推荐）**：
+
+  ```yaml
+  services:
+    ntfy:
+      image: binwiederhier/ntfy:latest
+      command: serve
+      restart: unless-stopped
+      ports:
+        - "127.0.0.1:8080:8080"
+      volumes:
+        - ./server.yml:/etc/ntfy/server.yml:ro
+        - ./ntfy-data:/etc/ntfy
+  ```
+
+  启动后创建账号（按提示设置密码）：
+
+  ```bash
+  docker compose up -d
+  docker compose exec ntfy ntfy user add --role=admin myuser
+  ```
+
+- **Linux 宿主机安装（Debian / Ubuntu）**：
+
+  按 [ntfy 官方安装文档](https://docs.ntfy.sh/install/) 安装软件包后，将上述配置写入 `/etc/ntfy/server.yml`，启动服务并创建账号：
+
+  ```bash
+  sudo systemctl enable --now ntfy
+  sudo ntfy user add --role=admin myuser
+  # 建议收紧凭据库与配置文件权限
+  sudo chmod 600 /etc/ntfy/auth.db /etc/ntfy/server.yml
+  ```
+
+  > 如果只想给客户端授予单个主题的读写权限，可创建普通用户并授权：`ntfy user add myuser` 后执行 `ntfy access myuser your-topic rw`。
+
+**③ 配置 HTTPS 反向代理（以 Caddy 为例）**
+
+将域名 DNS 解析指向服务器后，在 `/etc/caddy/Caddyfile` 中添加：
+
+```caddyfile
+ntfy.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+重载 Caddy 即可自动签发并续期 Let's Encrypt TLS 证书：
+
+```bash
+sudo systemctl reload caddy
+```
+
+### 2. 配置客户端
+
+首次运行 ntfy-Notifier 后，打开「设置」页填写连接信息并保存：
+
+| 字段 | 说明 |
+| --- | --- |
+| 服务器地址 | ntfy 服务器地址，推荐使用 `https://`（如 `https://ntfy.example.com`） |
+| 用户名 | ntfy 用户名（自建开启鉴权时必填；公共服务留空） |
+| 密码 | ntfy 密码（自建开启鉴权时必填；公共服务留空） |
+| 主题 | 订阅的话题名，如 `your-topic`（仅允许字母、数字、`-`、`_`，最长 64 字符） |
+| 允许远程不安全 HTTP | 默认关闭；仅在不具备 HTTPS 的内网/测试场景按需开启 |
+| 界面主题 | 跟随系统 / 浅色 / 深色 |
+| 开机自启 | 是否随 Windows / Android 开机启动 |
+| 自动复制验证码 | 命中「规则」页条件时，自动将验证码复制到剪贴板 |
+
+Windows 端托盘图标变为**绿色**（或 Android 常驻通知显示"正在接收推送"），即表示 SSE 长连接已建立。
+
+### 3. 发送测试消息验证
+
+在任意终端执行以下命令，验证推送提醒与验证码自动复制是否生效：
+
+```bash
+# 自建带鉴权服务
+curl -u "myuser:your-password" \
+  -H "Title: 测试通知" \
+  -d "您的验证码是 123456，5分钟内有效" \
+  https://ntfy.example.com/your-topic
+
+# 如使用官方公共服务体验（无需 -u）
+curl -H "Title: 测试通知" \
+  -d "您的验证码是 123456，5分钟内有效" \
+  https://ntfy.sh/your-random-topic-name
+```
+
+正常情况下客户端会立即弹出系统通知，推送页新增一条记录；若开启了"自动复制验证码"，`123456` 会同时写入剪贴板。
+
+### 4. 常见消息上游与保活建议
+
+- **手机短信转发（验证码同步）**：
+  - **iOS**：使用系统「快捷指令」→「自动化」→「信息」（包含"验证码"等关键词）→ 执行「获取 URL 内容」（方法 `POST`，URL 为 `https://ntfy.example.com/your-topic`，请求体为短信内容，请求头添加 `Authorization: Basic <base64(用户名:密码)>`）。
+  - **Android**：使用支持 Webhook 的短信转发工具，按同样格式向上述 URL 发送 `POST` 请求。
+  - **脚本与监控告警**：任何支持 HTTP POST 的工具（`curl`、GitHub Actions、服务器监控等）均可直接推送。
+- **Android 后台保活设置**：
+  - 首次启动授予通知权限；
+  - 在系统应用设置中关闭本应用的**电池优化 / 省电限制**，并允许**自启动**与**后台运行**（国产定制 ROM 尤为重要），以确保常驻前台服务不被系统回收。
+
+### 数据目录
+
+Windows 数据文件位于 `%APPDATA%\ntfy-notifier\`：
+
+| 文件 | 用途 |
+| --- | --- |
+| `config.json` | 配置，密码以 Windows DPAPI 加密保存 |
+| `preferences.json` | 界面主题偏好（与 `config.json` 分开存储） |
+| `history.db` | SQLite 推送历史（最近 1000 条） |
+| `ui_state.json` | 表格列顺序与列宽记忆 |
+| `rules.json` | 验证码规则（关键词、位数、匹配模式、优先级） |
+| `app.ico` | 通知图标，运行时自动生成 |
+
+> 密码加密依赖 Windows DPAPI，与当前 Windows 用户绑定。直接拷贝 `config.json` 到其他电脑无法解密，需在新机器上重新填写密码。Android 端数据位于应用私有目录，凭据使用 Android Keystore 加密保存。
 
 ## 开发环境
 
@@ -113,33 +257,7 @@ Android 端说明：
 - 验证码由"规则"页匹配：命中时通知上出现"复制验证码"按钮，开启"自动复制验证码"（设置页）时自动写入剪贴板，配合输入法剪贴板栏实现一键输入。
 - 数据目录为应用私有目录（`app.path().app_data_dir()`），包含 `config.json`、`history.db`、`ui_state.json`、`rules.json`。
 - Android 端"开机自启"由 Boot 广播接收器实现（需系统允许自启动）。
-
-## 配置
-
-首次运行后在“设置”页填写：
-
-| 字段 | 说明 |
-| --- | --- |
-| 服务器地址 | ntfy 服务器地址，推荐使用 `https://` |
-| 用户名 | ntfy 用户名（可选） |
-| 密码 | ntfy 密码（可选） |
-| 主题 | 订阅的话题名，如 `your-topic` |
-| 界面主题 | 跟随系统 / 浅色 / 深色 |
-| 开机自启 | 是否随 Windows 启动 |
-| 自动复制验证码 | 收到验证码时自动复制到剪贴板 |
-
-数据文件位于 `%APPDATA%\ntfy-notifier\`：
-
-| 文件 | 用途 |
-| --- | --- |
-| `config.json` | 配置，密码以 Windows DPAPI 加密保存 |
-| `preferences.json` | 界面主题偏好（与 `config.json` 分开存储） |
-| `history.db` | SQLite 推送历史（最近 1000 条） |
-| `ui_state.json` | 表格列顺序与列宽记忆 |
-| `rules.json` | 验证码规则（关键词、位数、匹配模式、优先级） |
-| `app.ico` | 通知图标，运行时自动生成 |
-
-> 密码加密依赖 Windows DPAPI，与当前 Windows 用户绑定。直接拷贝 `config.json` 到其他电脑无法解密，需在新机器上重新填写密码。
+- 当前 `gen/android/app/build.gradle.kts` 中 `release` 构建类型默认复用 `debug` 签名；如需上架应用商店或独立正式分发，请替换为自己的 release signingConfig。
 
 ## 测试
 
